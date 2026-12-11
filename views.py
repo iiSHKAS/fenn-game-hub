@@ -12,6 +12,7 @@ import math
 
 import fenn
 import model
+import otherlib
 import ui
 from ui import Canvas
 
@@ -55,11 +56,11 @@ def status(st):
     wait = st.get("launching")
     if wait and wait["until"] > st["now"] and str(st["running_app"]) != wait["appid"]:
         return "busy", "Starting " + wait["name"]
-    if not st["steam_running"]:
-        return "off", "Steam isn't running"
     game = st["lib"].games.get(str(st["running_app"])) if st["running_app"] else None
     if game:
         return "play", "Playing " + game["name"]
+    if not st["steam_running"]:
+        return "off", "Steam isn't running"
     cur = st["current"]
     if cur:
         return "on", "Signed in as " + cur["persona"]
@@ -110,6 +111,24 @@ def steam_mark(nodes, c, st, cx, cy, s, tw, th, disc=None):
         nodes.append(ui.place(fenn.image(path=path, width=s, height=s), cx - s / 2, cy - s / 2, s, s, tw, th))
     else:
         c.glyph(cx, cy, "steam-logo", size=s, color=st["pal"].steam)
+
+
+def source_mark(nodes, c, st, source, cx, cy, s, tw, th, disc=None):
+    """Where a game comes from: Steam's logo, the Epic launcher's icon (an "E" tile until it is
+    saved), or a folder for a game added by path."""
+    if source == otherlib.STEAM:
+        return steam_mark(nodes, c, st, cx, cy, s, tw, th, disc)
+    if disc is not None:
+        disc.circle(cx, cy, s / 2 + 2.5, fill="#0A0A0CB8")
+    if source == otherlib.EPIC and st["lib"].epic_logo:
+        nodes.append(ui.place(fenn.image(path=st["lib"].epic_logo, width=s, height=s), cx - s / 2, cy - s / 2,
+                              s, s, tw, th))
+    elif source == otherlib.EPIC:
+        c.rect(cx - s / 2, cy - s / 2, s, s, fill="#F5F5F7", radius=s * .22)
+        c.text(cx, cy, "E", size=s * .72, color="#111216", anchor="center", bold=True)
+    else:
+        c.circle(cx, cy, s / 2, fill="#3A3D48")
+        c.glyph(cx, cy, "folder", size=s * .68, color="#F5F5F7", fill=True)
 
 
 def avatar(nodes, c, p, acct, cx, cy, r, total_w, total_h, ring=None):
@@ -276,8 +295,40 @@ def game_menu_row(st, game, idx, acct, W, selected):
     return ui.layers(H, *nodes)
 
 
+def option_row(st, id_, icon, title, sub, W):
+    p, H = st["pal"], 48
+    c = Canvas(W, H)
+    c.circle(26, H / 2, 16, fill=p.surface2)
+    c.glyph(26, H / 2, icon, size=16, color=p.text)
+    c.text(54, H / 2 - 8, ui.fit(title, 13.5, W - 54 - 16, True), size=13.5, color=p.text, bold=True)
+    c.text(54, H / 2 + 10, ui.fit(sub, 11, W - 54 - 16), size=11, color=p.dim)
+    return c.node(id=id_, tooltip=title)
+
+
+def game_options(st, game, W):
+    """The rows under the accounts: the picture, and for a game added by path its file and name."""
+    lib = st["lib"]
+    source = game.get("source", otherlib.STEAM)
+    rows = []
+    if source != otherlib.STEAM:
+        rows.append(option_row(st, "opt:play", "play", "Play", lib.source_label(source), W))
+    rows.append(option_row(st, "opt:art", "image", "Choose a picture…", "A cover, an icon (.ico) or a program's icon", W))
+    if lib.covers.get(game["appid"]):
+        rows.append(option_row(st, "opt:artx", "arrow-counter-clockwise", "Use the original picture",
+                               "Removes the picture you chose", W))
+    if source == otherlib.CUSTOM:
+        rows.append(option_row(st, "opt:path", "file-arrow-up", "Change the file…", game["path"], W))
+    if game.get("folder"):
+        rows.append(option_row(st, "opt:folder", "folder-open", "Open the folder", game["folder"], W))
+    if source == otherlib.CUSTOM:
+        rows.append(section_canvas(st, "NAME", "Press Enter to save", W).node())
+        rows.append(fenn.text_input("ren", game["name"], hint="Game name", width=W))
+        rows.append(option_row(st, "opt:remove", "trash", "Remove from Game Hub", "The game's files are not touched", W))
+    return rows
+
+
 def game_menu(st, W, tail=()):
-    """Which account starts one game; the choice is saved for that game."""
+    """One game: which account starts it (Steam), its picture, and its file (added by path)."""
     lib, p = st["lib"], st["pal"]
     game = lib.games.get(st["pick_for"])
     head = Canvas(W, 62)
@@ -288,13 +339,19 @@ def game_menu(st, W, tail=()):
     if pic:
         nodes.append(ui.place(fenn.image(path=pic, width=34, height=46, rounding=7), 10, 8, 34, 46, W, 62))
     over.text(56, 21, ui.fit(game["name"], 14, W - 56 - 60, True), size=14, color=p.text, bold=True)
-    over.text(56, 41, "Pick the account this game starts with", size=11.5, color=p.dim)
+    source = game.get("source", otherlib.STEAM)
+    accounts = lib.accounts if source == otherlib.STEAM else []
+    over.text(56, 41, "Pick the account this game starts with" if accounts else lib.source_label(source),
+              size=11.5, color=p.dim)
     over.glyph(W - 26, 31, "x", size=15, color=p.faint)
     nodes.append(over.node(id="gmx", tooltip="Back"))
-    pin = lib.pinned(game["appid"])
-    rows = [game_menu_row(st, game, -1, None, W, not pin)]
-    for i, a in enumerate(lib.accounts):
-        rows.append(game_menu_row(st, game, i, a, W, bool(pin) and pin["accountid"] == a["accountid"]))
+    rows = []
+    if accounts:
+        pin = lib.pinned(game["appid"])
+        rows.append(game_menu_row(st, game, -1, None, W, not pin))
+        for i, a in enumerate(accounts):
+            rows.append(game_menu_row(st, game, i, a, W, bool(pin) and pin["accountid"] == a["accountid"]))
+    rows += game_options(st, game, W)
     return fenn.column([ui.layers(62, *nodes), fenn.column(rows + list(tail), gap=2, scroll=True, id="accts")], gap=8)
 
 
@@ -377,7 +434,8 @@ def poster_size(W):
 
 
 def poster_chip(pw, wide=True):
-    """x, y, w, h of the pill at the top right: the account's picture and an arrow (a button)."""
+    """x, y, w, h of the pill at the top right (a button): the account's picture and an arrow, or
+    three dots for a game without accounts."""
     return pw - 6 - 40, 6, 40, 24
 
 
@@ -392,14 +450,15 @@ def poster(st, card, pw, ph, focus=False):
     nodes, _ = art_background(st, card, pw, ph, r)
     acct = card["account"]
     under = Canvas(pw, ph)
-    under.circle(18, 18, 13, fill="#0A0A0CB8")                         # the Steam logo's disc
-    if acct:
-        cx0, cy0, cw, ch = poster_chip(pw)
-        under.rect(cx0, cy0, cw, ch, fill="#0A0A0CC0", radius=12)
+    under.circle(18, 18, 13, fill="#0A0A0CB8")                         # the store logo's disc
+    cx0, cy0, cw, ch = poster_chip(pw)
+    under.rect(cx0, cy0, cw, ch, fill="#0A0A0CC0", radius=12)
     nodes.append(under.node())
     c = Canvas(pw, ph)
-    steam_mark(nodes, c, st, 18, 18, 16, pw, ph)
-    if acct:
+    source_mark(nodes, c, st, card["source"], 18, 18, 16, pw, ph)
+    if not acct:
+        c.glyph(cx0 + cw / 2, cy0 + 12, "dots-three", size=18, color="#E6E8EE")
+    else:
         avatar(nodes, c, p, acct, cx0 + 13, cy0 + 12, 9, pw, ph, ring="#FFFFFFE6" if card["pinned"] else None)
         c.glyph(cx0 + cw - 11, cy0 + 12, "caret-down", size=11, color="#E6E8EE")
     if card["dim"]:
@@ -421,6 +480,8 @@ def poster(st, card, pw, ph, focus=False):
     if card["running"]:
         c.circle(11, my, 3, fill=p.green)
         c.text(18, my, "Playing", size=10, color=p.green, bold=True)
+    elif card["missing"]:
+        c.text(8, my, "File missing", size=10, color=p.amber, bold=True)
     elif not card["ready"]:
         c.text(8, my, "Updating…", size=10, color=p.amber, bold=True)
     elif card["mins"]:
@@ -437,7 +498,9 @@ def poster(st, card, pw, ph, focus=False):
         c.rect(1, 1, pw - 2, ph - 2, radius=r - 1, stroke="#F5F5F7", width=2)
     else:
         c.rect(.5, .5, pw - 1, ph - 1, radius=r - .5, stroke="#FFFFFF1F", width=1)
-    who = ""
+    who = "\nClick the three dots for its picture and options"
+    if card["source"] == otherlib.EPIC and st["lib"].epic_user:
+        who = f"\nEpic account: {st['lib'].epic_user}" + who
     if acct:
         who = f"\nStarts with {acct['persona']}" + (" (your choice)" if card["pinned"] else "") + "\nClick the picture and arrow at the top to change the account"
     nodes.append(c.node(id=f"g:{card['appid']}", tooltip=card["name"] + "\n" + model.meta(card, st["now"]) + who))
@@ -476,15 +539,16 @@ def result_row(st, card, W, first, query):
         c.rect(8, (H - th) / 2, tw, th, fill=ui.mix(_hue(card["name"]), "#000000", .3), radius=7)
         c.text(8 + tw / 2, H / 2, card["name"][:1].upper(), size=16, color="#FFFFFFCC", anchor="center", bold=True)
     name, acct = card["name"], card["account"]
-    right = W - 12
+    pill = Canvas(W, H)
+    pill.rect(W - 62, H / 2 - 15, 54, 30, fill=p.surface2, radius=15)
+    pill.rect(W - 61.5, H / 2 - 14.5, 53, 29, radius=14.5, stroke=p.accent if card["pinned"] else p.rim, width=1)
+    nodes.insert(1, pill.node())
     if acct:
-        pill = Canvas(W, H)
-        pill.rect(W - 62, H / 2 - 15, 54, 30, fill=p.surface2, radius=15)
-        pill.rect(W - 61.5, H / 2 - 14.5, 53, 29, radius=14.5, stroke=p.accent if card["pinned"] else p.rim, width=1)
-        nodes.insert(1, pill.node())
         avatar(nodes, c, p, acct, W - 62 + 17, H / 2, 11, W, H)
         c.glyph(W - 20, H / 2, "caret-down", size=12, color=p.dim)
-        right = W - 62 - 10
+    else:
+        c.glyph(W - 35, H / 2, "dots-three", size=20, color=p.dim)
+    right = W - 62 - 10
     if first:
         right = keycap(c, p, right, H / 2, "Enter", solid=True) - 8
     else:
@@ -499,14 +563,16 @@ def result_row(st, card, W, first, query):
         x0 = 54 + ui.text_width(shown[:i], 14, True)
         c.rect(x0 - 1, H / 2 - 18, ui.text_width(shown[i:i + len(query)], 14, True) + 2, 20, fill=ui.alpha(p.text, 0x33), radius=3)
     c.text(54, H / 2 - 8, shown, size=14, color=p.text, bold=True)
-    steam_mark(nodes, c, st, 61, H / 2 + 11, 12, W, H)
+    source_mark(nodes, c, st, card["source"], 61, H / 2 + 11, 12, W, H)
     sub = model.playtime(card["mins"]) + (" played" if card["mins"] else "")
     if acct:
         sub += " · " + ("your pick " if card["pinned"] else "as ") + acct["persona"]
+    elif card["source"] == otherlib.EPIC and st["lib"].epic_user:
+        sub += " · as " + st["lib"].epic_user
     c.text(74, H / 2 + 11, ui.fit(sub, 11.5, avail - 20), size=11.5, color=p.dim)
     if card["running"]:
         c.circle(W - 14, 12, 4, fill=p.green)
-    nodes.append(c.node(id=f"g:{card['appid']}", tooltip=f"Play {name}" + (f"\nClick the round picture to change the account" if acct else "")))
+    nodes.append(c.node(id=f"g:{card['appid']}", tooltip=f"Play {name}\nClick the button at the right for " + ("the account and picture" if acct else "options")))
     return ui.layers(H, *nodes)
 
 
@@ -514,8 +580,12 @@ def result_actions(st, first, W):
     p = st["pal"]
     c = Canvas(W, 74)
     c.rect(0, 0, W, 1, fill=p.rim)
-    rows = (("users", f"Choose the account for {first['name']}", "other", "caret-right"),
-            ("arrow-square-out", "Open in Steam", "steam", None))
+    if first["source"] == otherlib.STEAM:
+        rows = (("users", f"Choose the account for {first['name']}", "other", "caret-right"),
+                ("arrow-square-out", "Open in Steam", "steam", None))
+    else:
+        rows = (("sliders", f"Options for {first['name']}", "other", "caret-right"),
+                ("folder-open", "Open the folder", "folder", None))
     for i, (icon, label, action, tail) in enumerate(rows):
         y = 8 + i * 34
         c.glyph(22, y + 16, icon, size=16, color=p.faint)
@@ -526,17 +596,28 @@ def result_actions(st, first, W):
     return c
 
 
+def add_poster(st, pw, ph):
+    """The last tile of the grid: add a game by choosing its file."""
+    p, r = st["pal"], 12
+    c = Canvas(pw, ph)
+    c.rect(0, 0, pw, ph, fill=p.surface, radius=r)
+    c.rect(.5, .5, pw - 1, ph - 1, radius=r - .5, stroke=p.rim, width=1)
+    c.circle(pw / 2, ph * .42, 18, fill=p.surface2)
+    c.glyph(pw / 2, ph * .42, "plus", size=18, color=p.text)
+    c.text(pw / 2, ph * .42 + 36, "Add game", size=11.5, color=p.dim, anchor="center", bold=True)
+    return c.node(id="add", tooltip="Add a game by choosing its program or shortcut")
+
+
 def library_column(st, cards, W, tail=()):
     p = st["pal"]
     query = st["query"].strip()
     children = []
     if not cards:
-        if not st["lib"].root:
-            children.append(empty_card(st, W, "Steam isn't installed", "Install Steam and sign in once to use this panel."))
-        elif query:
+        if query:
             children.append(empty_card(st, W, "No games match", f"Nothing called “{query}”."))
         else:
-            children.append(empty_card(st, W, "No installed games", "Games you install in Steam appear here."))
+            children.append(empty_card(st, W, "No installed games", "Steam and Epic games appear here."))
+            children.append(add_poster(st, *poster_size(W)))
         return fenn.column(children + list(tail), gap=GAP)
     if query:
         children.append(section_canvas(st, f"{len(cards)} RESULT{'S' if len(cards) != 1 else ''}", "Enter plays the first one", W).node())
@@ -544,10 +625,11 @@ def library_column(st, cards, W, tail=()):
         children.append(fenn.column(rows, gap=2))
         children.append(result_actions(st, cards[0], W).node(id="act"))
         return fenn.column(children + list(tail), gap=8, scroll=True, id="lib")
-    children.append(section_canvas(st, "JUMP IN", "Click the arrow on a game to pick its account", W).node())
+    children.append(section_canvas(st, "JUMP IN", "Top right of a game: account and picture", W).node())
     pw, ph = poster_size(W)
-    for i in range(0, len(cards), POSTER_COLS):
-        row = [poster(st, c, pw, ph, focus=(i + j == 0)) for j, c in enumerate(cards[i:i + POSTER_COLS])]
+    tiles = [poster(st, c, pw, ph, focus=(i == 0)) for i, c in enumerate(cards)] + [add_poster(st, pw, ph)]
+    for i in range(0, len(tiles), POSTER_COLS):
+        row = tiles[i:i + POSTER_COLS]
         children.append(fenn.row(row, gap=GAP))
     return fenn.column(children + list(tail), gap=GAP - 2, scroll=True, id="lib")
 
@@ -778,7 +860,7 @@ def preview_hero(st, card, W):
     under = Canvas(W, H)
     under.circle(W - 26, 25, 15, fill="#0A0A0CB8")
     nodes.append(under.node())
-    steam_mark(nodes, c, st, W - 26, 25, 20, W, H)
+    source_mark(nodes, c, st, card["source"], W - 26, 25, 20, W, H)
     c.rect(12, 12, lw, 22, fill="#0A0A0C99", radius=11)
     c.text(12 + lw / 2, 23, label, size=10, color="#E6E8EE", anchor="center", bold=True)
     c.text(14, H - 58, ui.fit(card["name"], 22, W - 100, True), size=22, color="#FFFFFF", bold=True)
@@ -811,23 +893,29 @@ def preview_view(st):
     p, W = st["pal"], st["W"]
     cur = st["current"]
     live = bool(cur and st["steam_running"])
+    cards = [x for x in st["lib"].cards(model.AUTO, "", cur, st["running_app"]) if x["last"] or x["running"]]
+    epic = st["lib"].epic_user if cards and cards[0]["source"] == otherlib.EPIC else ""
     strip = Canvas(W, 44)
     nodes = []
     strip.rect(0, 0, W, 44, fill=p.surface, radius=12)
-    if live:
-        avatar(nodes, strip, p, cur, 22, 22, 16, W, 44)
+    if live or epic:
+        avatar(nodes, strip, p, {"persona": epic, "avatar": ""} if epic else cur, 22, 22, 16, W, 44)
         strip.circle(34, 34, 6, fill=p.ring)
         strip.circle(34, 34, 4.5, fill=p.green)
     kind, label = status(st)
-    strip.text(46, 16, ui.fit(cur["persona"] if live else "Steam", 13.5, W - 46 - 44, True), size=13.5, color=p.text, bold=True)
+    name = epic or (cur["persona"] if live else "Steam")
+    strip.text(46, 16, ui.fit(name, 13.5, W - 46 - 44, True), size=13.5, color=p.text, bold=True)
     sub = {"on": "Signed in to Steam", "play": label, "busy": label, "off": "Not running", "wait": "Starting…"}[kind]
+    if epic and kind in ("on", "off", "wait"):
+        sub = "Signed in to Epic Games"
     strip.text(46, 31, ui.fit(sub, 11, W - 46 - 44), size=11, color=p.green if kind == "play" else p.dim)
-    if live:
+    if epic:
+        source_mark(nodes, strip, st, otherlib.EPIC, W - 24, 22, 24, W, 44)
+    elif live:
         steam_mark(nodes, strip, st, W - 24, 22, 24, W, 44)
     else:
         steam_mark(nodes, strip, st, 22, 22, 26, W, 44)
     parts = [ui.layers(44, *(nodes + [strip.node()]))]
-    cards = [x for x in st["lib"].cards(model.AUTO, "", cur, st["running_app"]) if x["last"] or x["running"]]
     if cards:
         parts.append(preview_hero(st, cards[0], W))
         rest = cards[1:5]
@@ -854,7 +942,8 @@ def bar_view(st):
     cards = [x for x in st["lib"].cards(model.AUTO, "", cur, st["running_app"]) if x["last"] or x["running"]]
     top = cards[0] if cards else None
     wait = st.get("launching")
-    if kind == "off" or not cards:
+    outside = bool(top) and top["source"] != otherlib.STEAM       # Steam being closed says nothing about it
+    if not cards or (kind == "off" and not outside):
         name = "Steam"
     else:
         name = top["name"]
@@ -862,7 +951,11 @@ def bar_view(st):
         name = wait["name"]
     elif st["job"] and st["job"].get("game"):
         name = st["job"]["game"]["name"]
-    if kind == "play":
+    # the second line belongs to the game shown: Steam's account only under a Steam game
+    foreign = outside and kind in ("on", "off", "wait")
+    if foreign:
+        sub = st["lib"].source_label(top["source"])
+    elif kind == "play":
         since = st.get("play_since") or 0
         sub = "Playing" + (" · " + clock(st["now"] - since) if since else "")
     elif kind == "busy":
@@ -908,9 +1001,10 @@ def bar_view(st):
                 over.rect(x + .5, y + .5, 23, 31, radius=4.5, stroke="#FFFFFF38", width=1)
     else:
         steam_mark(nodes, over, st, 8 + 14, 20, 26, W, BAR_H)
-    name_c = p.faint if kind == "off" else p.text
+    name_c = p.faint if kind == "off" and not outside else p.text
     over.text(x_text, 14, ui.fit(name, 13, W - x_text - 12, True), size=13, color=name_c, bold=True)
-    dot = _dot(p, kind)
+    signed = foreign and top["source"] == otherlib.EPIC and bool(st["lib"].epic_user)
+    dot = (p.green if signed else p.faint) if foreign else _dot(p, kind)     # green: signed in
     over.circle(x_text + 3, 28.5, 3, fill=dot)
     over.text(x_text + 11, 28.5, ui.fit(sub, 10.5, W - x_text - 22), size=10.5,
               color=p.green if kind == "play" else p.amber if kind == "busy" else p.dim, bold=kind in ("play", "busy"))
@@ -923,12 +1017,24 @@ def bar_view(st):
     return ui.layers(BAR_H, *nodes), W
 
 
+def bar_tooltip(st):
+    """What Steam is doing; when the item shows another launcher's game, that game instead."""
+    kind, label = status(st)
+    if kind in ("on", "off", "wait"):
+        cards = [x for x in st["lib"].cards(model.AUTO, "", st["current"], st["running_app"]) if x["last"] or x["running"]]
+        if cards and cards[0]["source"] != otherlib.STEAM:
+            return f"{cards[0]['name']} · {st['lib'].source_label(cards[0]['source'])}"
+    return label
+
+
 def bar_menu(st):
     items = []
     last = st["lib"].last_game()
     if last and str(st["running_app"]) != last:
         items.append(fenn.menu_item("m:last", "Play " + ui.fit(st["lib"].games[last]["name"], 12, 200, True), "play"))
-    items.append(fenn.menu_item("m:open", "Open Steam", "steam-logo"))
+    if st["lib"].root:
+        items.append(fenn.menu_item("m:open", "Open Steam", "steam-logo"))
+    items.append(fenn.menu_item("m:add", "Add a game…", "plus"))
     cur = st["current"]
     for a in st["lib"].accounts:
         if cur and a["accountid"] == cur["accountid"] and st["steam_running"]:

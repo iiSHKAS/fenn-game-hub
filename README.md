@@ -1,10 +1,10 @@
 # Game Hub
 
-**Your Steam games on the Windows taskbar. Pick a game and it starts on the right account.**
+**Your Steam and Epic games, and any game you add, on the Windows taskbar. Pick a game and it starts.**
 
 If that account is already signed in, the game starts right away. If not, the plugin restarts Steam on that account and then starts the game. It never asks for, reads or stores your password.
 
-Game Hub works with **Steam** for now.
+Game Hub works with **Steam** (including account switching), the **Epic Games Launcher**, and **any program you add by path**.
 
 <p align="center">
   <img src="docs/images/taskbar.png" alt="The Game Hub item on the taskbar and its states" width="820">
@@ -78,6 +78,18 @@ In the list for one game, each row shows that account's own hours. Pick **Auto**
   <img src="docs/images/game-account.png" alt="Choosing the account for one game" width="456">
 </p>
 
+## Epic Games
+
+Installed Epic games show up on their own, marked with the launcher's icon, with the launcher's covers. Both the current launcher and the older one are read. Epic starts them with whichever Epic account is signed in, and with the current launcher its display name is shown. Game Hub does not switch Epic accounts.
+
+## Add your own game
+
+Press the **Add game** tile at the end of the grid (or right-click the taskbar item, **Add a game…**) and choose a program or shortcut (`.exe`, `.lnk`, `.url`, `.bat`). Its icon becomes its cover. Click the **three dots** on its cover to rename it, change the file, open its folder or remove it.
+
+## Your own pictures
+
+For **any** game, open its menu (top right of the cover) and press **Choose a picture…**. A cover is cut to fit; a square picture, an `.ico` file or a program's icon is shown whole in the middle. **Use the original picture** undoes it.
+
 ## Switching accounts
 
 Steam is signed in to one account at a time, so switching means restarting it. The panel shows each step:
@@ -98,7 +110,7 @@ Steam is signed in to one account at a time, so switching means restarting it. T
 
 - **Windows**
 - **[Fenn](https://fenn.click)**
-- **Steam**, installed
+- **Steam** and / or the **Epic Games Launcher** (neither is needed for games you add)
 - **Python 3** that runs as `python` (tick *Add Python to PATH* when you install it). No extra packages.
 
 Sign in to each account in Steam **once** with **Remember me** ticked, so Steam can switch without a password. If it still asks for a password or a Steam Guard code, type it in Steam's own window.
@@ -108,6 +120,7 @@ Sign in to each account in Steam **once** with **Remember me** ticked, so Steam 
 **What it reads, on your PC**
 
 - Steam's files and registry entries: installed games, remembered accounts (names and avatars), play times and cover art.
+- The Epic Games Launcher's list of installed games, its picture cache, and the display name of the signed-in account (from the launcher's `auth.json`; the email in it is not used, and the token file is never opened).
 - The list of running programs, to know whether a game is open.
 
 **What it changes, when you start or switch**
@@ -118,16 +131,17 @@ Sign in to each account in Steam **once** with **Remember me** ticked, so Steam 
 
 **What it sends over the internet**
 
-- Only a request to Steam's image server (`cdn.cloudflare.steamstatic.com`) when a game has no cover on your PC. The request contains the game's Steam ID.
+- Only requests to Steam's image server (`cdn.cloudflare.steamstatic.com`) or Epic's (the address in the launcher's own cache) when a game has no cover on your PC.
 - No analytics. Your account details are not sent anywhere.
 
 **What it saves**, in its own data folder
 
-- Your account choices, downloaded covers, and a small log of games started and accounts switched. The log includes account login names.
+- Your account choices, added games, chosen pictures, play times of non-Steam games, downloaded covers, and a small log of games started and accounts switched. The log includes account login names.
 
 ## Good to know
 
-- Steam games only for now. Other launchers are not supported yet.
+- For Epic and added games, play time is counted by Game Hub itself, only while Fenn is running.
+- The file window and the picture resizing run through `winhelper.ps1` (Windows PowerShell).
 - Hours come from the Steam files on this PC, so they can differ from your online profile.
 - In Auto, the hours on a cover are the total of all your accounts on this PC.
 
@@ -135,4 +149,4 @@ Sign in to each account in Steam **once** with **Remember me** ticked, so Steam 
 
 [MIT License](LICENSE) · Made by **SHKAS** ([@iishkas](https://github.com/iishkas))
 
-*Not affiliated with or endorsed by Valve. Steam and the Steam logo are trademarks of Valve Corporation. Game names and cover art belong to their owners.*
+*Not affiliated with or endorsed by Valve. Steam and the Steam logo are trademarks of Valve Corporation. Epic Games and its logo are trademarks of Epic Games, Inc. Game names and cover art belong to their owners.*

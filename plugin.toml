@@ -1,4 +1,4 @@
-# Game Hub, Steam on Fenn's taskbar: who is signed in, switch account and start a game in one tap.
+# Game Hub, your games on Fenn's taskbar: Steam (with account switching), Epic Games and your own.
 id = "game-hub"
 name = "Game Hub"
 icon = "game-controller"
@@ -6,9 +6,9 @@ size = "wide"
 run = ["python", "main.py"]
 mode = "live"
 notch = false
-description = "Your Steam games on the taskbar. Switch accounts and play in one click; each game starts with the account that played it last."
+description = "Your Steam and Epic games, and any game you add, on the taskbar. Switch Steam accounts and play in one click; choose your own pictures."
 author = "SHKAS"
-version = "0.1.0"
+version = "0.2.0"
 
 [taskbar]
 popup_width = 456

@@ -1,4 +1,4 @@
-"""Game Hub, Steam on Fenn's taskbar: see who is signed in, switch account and start a game in one tap.
+"""Game Hub, Steam, Epic Games and your own games on Fenn's taskbar: see who is signed in, switch account and start a game in one tap.
 
 Pick a game: if the account that should play it is already signed in, it just starts. If not,
 Steam is closed, reopened as that account, and the game is started once it is signed in.
@@ -12,9 +12,11 @@ import time
 
 import fenn
 import model
+import otherlib
 import steamlib
 import ui
 import views
+import winhelper
 
 app = fenn.Plugin()
 ROOT = steamlib.steam_root()
@@ -39,16 +41,27 @@ def note(message):
 
 
 runner = steamlib.Runner(ROOT, dry=DRY, log=note) if ROOT else None
-lib = model.Library(ROOT, art_dir=os.path.join(app.data_dir, "art"))
-if ROOT:
-    lib.scan()
-
 saved = app.load("settings", {}) or {}
 pins = {str(k): str(v) for k, v in (saved.get("pins") or {}).items()}      # appid -> account login
-lib.pins = pins
+custom = [dict(e) for e in saved.get("custom") or [] if e.get("id") and e.get("path")]    # games added by path
+covers = {str(k): dict(v) for k, v in (saved.get("covers") or {}).items()}   # appid -> chosen pictures
+plays = otherlib.Plays(app.load("plays", {}), lambda data: app.save("plays", data))
+ART_DIR = os.path.join(app.data_dir, "art")
+
+
+def new_library():
+    fresh = model.Library(ROOT, art_dir=ART_DIR, custom=custom, covers=covers, plays=plays,
+                          epic=otherlib.epic_paths())
+    fresh.pins = pins
+    return fresh
+
+
+lib = new_library()
+lib.scan()
 ui_state = {"mode": saved.get("mode", model.AUTO), "query": "", "job": None, "confirm": None, "flash": None,
             "popup_w": 428, "preview_w": 332, "scanning": False, "last_running": 0,
-            "picker": False, "pick_for": None, "play_since": 0, "launching": None}
+            "picker": False, "pick_for": None, "play_since": 0, "launching": None,
+            "external": "", "picking": False}
 
 
 # --- the moment ---------------------------------------------------------------------------------
@@ -63,7 +76,7 @@ def snapshot():
             "query": ui_state["query"], "job": ui_state["job"], "confirm": ui_state["confirm"],
             "flash": ui_state["flash"], "now": time.time(), "steam_running": running,
             "current": lib.account_by_id(user) if user else None,
-            "running_app": steamlib.running_app() if running else 0,
+            "running_app": (steamlib.running_app() if running else 0) or ui_state["external"] or 0,
             "picker": ui_state["picker"], "pick_for": ui_state["pick_for"],
             "show_avatars": mode == model.AUTO, "play_since": ui_state["play_since"],
             "launching": ui_state["launching"]}
@@ -81,7 +94,7 @@ def refresh(force=False, typing=False):
         return app.popup(views.popup_view(st))
     track_games(st)
     bar, width = views.bar_view(st)
-    kind, label = views.status(st)
+    label = views.bar_tooltip(st)
     app._once("bar", fenn._clean({"type": "bar", "view": bar, "width": width, "tooltip": label,
                                   "menu": views.bar_menu(st)}))
     if app.popup_open:        # a card over the open panel would overlap it
@@ -121,8 +134,17 @@ def tick():
         ui_state["flash"] = None
     if lib.stale():                      # a game was installed or removed: read the list again
         rescan()
+    watch_others()
     refresh()
     app.retime(tick, next_tick())
+
+
+def watch_others():
+    """Steam reports its own running game; for the others, look at the running programs."""
+    if all(g.get("source") == otherlib.STEAM for g in lib.games.values()):
+        ui_state["external"] = ""
+        return
+    ui_state["external"] = plays.update(otherlib.running_games(lib.games, steamlib._process_paths()))
 
 
 # --- animation: only while the switching screen is on show ------------------------------------------
@@ -160,28 +182,29 @@ def set_flash(kind, text):
 
 
 def save():
-    app.save("settings", {"mode": ui_state["mode"], "pins": pins})
+    app.save("settings", {"mode": ui_state["mode"], "pins": pins, "custom": custom, "covers": covers})
 
 
-# --- reading Steam again ----------------------------------------------------------------------------
+# --- reading the games again ----------------------------------------------------------------------------
 
 def rescan(delay=0.0):
-    if not ROOT or ui_state["scanning"]:
+    if ui_state["scanning"]:
         return
     ui_state["scanning"] = True
 
     def work():
         try:
             time.sleep(delay)
-            fresh = model.Library(ROOT, art_dir=lib.art_dir)
-            fresh.pins = pins
+            fresh = new_library()
             fresh.scan()
             app.post({"type": "scanned", "lib": fresh})
-            missing = [a for a in fresh.games if not fresh.art.get(a, {}).get("portrait")]
+            missing = [a for a in fresh.games if fresh.is_steam(a) and not fresh.art.get(a, {}).get("portrait")]
             for appid in missing[:12]:                 # pictures Steam never downloaded: fetch the cover
                 if steamlib.download_art(appid, fresh.art_dir):
                     fresh.art[appid] = steamlib.artwork(ROOT, appid, fresh.art_dir)
-            if missing:
+            logo = make_epic_logo(fresh)
+            made = make_epic_covers(fresh)
+            if missing or made or logo:
                 app.post({"type": "scanned", "lib": fresh})
         finally:
             ui_state["scanning"] = False
@@ -189,12 +212,186 @@ def rescan(delay=0.0):
     threading.Thread(target=work, daemon=True).start()
 
 
+def make_epic_logo(fresh):
+    """The launcher's own icon, to mark its games. Saved once."""
+    if fresh.epic_logo or not any(g.get("source") == otherlib.EPIC for g in fresh.games.values()):
+        return False
+    program, out = otherlib.epic_launcher_exe(), os.path.join(fresh.art_dir, "epic_logo.png")
+    if not program or not winhelper.save_icon(program, out):
+        return False
+    fresh.epic_logo = out
+    return True
+
+
+def make_epic_covers(fresh):
+    """Epic's pictures, cut to the shapes Fenn shows. Made once and kept."""
+    wanted = {}
+    for appid, game in list(fresh.games.items()):
+        if game.get("source") != otherlib.EPIC or covers.get(appid) or len(fresh.art.get(appid, {})) == 3:
+            continue
+        sources = otherlib.epic_cover_sources(game, fresh.art_dir)
+        if sources:
+            wanted[otherlib.epic_cover_key(appid, fresh.art_dir)] = (appid, sources)
+    made = winhelper.make_covers([(key, sources) for key, (_, sources) in wanted.items()])
+    for key, files in made.items():
+        fresh.art[wanted[key][0]] = files
+    return bool(made)
+
+
 @app.on_message("scanned")
 def on_scanned(msg):
     global lib
     lib = msg["lib"]
     lib.pins = pins
+    lib.apply_custom()                       # a game or picture may have changed while it was read
     refresh()
+
+
+# --- games added by path, and pictures -----------------------------------------------------------------------
+
+def choose(what, appid=""):
+    """Opens the Windows file window in the background. what: "add" a game, change its "path",
+    or choose its picture ("art")."""
+    if ui_state["picking"]:
+        return
+    ui_state["picking"] = True
+    game = lib.games.get(appid)
+    if app.popup_open:
+        app.close_popup()
+
+    def work():
+        result = {"type": "chosen", "what": what, "appid": appid, "path": ""}
+        try:
+            if what == "art":
+                name = game["name"] if game else "the game"
+                path = winhelper.pick_file(f"Picture for {name}", winhelper.PICTURE_FILTER)
+                if path:
+                    result["art"] = winhelper.covers_from(path, os.path.join(ART_DIR, "custom"), appid)
+            else:
+                path = winhelper.pick_file("Choose the game's program or shortcut", winhelper.GAME_FILTER)
+                if path:
+                    result.update(winhelper.inspect(path))
+                    icon_from = result["target"] if result["target"].lower().endswith(".exe") else path
+                    if icon_from.lower().endswith(".exe"):
+                        result["art"] = winhelper.covers_from(icon_from, os.path.join(ART_DIR, "custom"), path)
+            result["path"] = path
+        finally:
+            app.post(result)
+
+    threading.Thread(target=work, daemon=True).start()
+
+
+def custom_entry(appid):
+    return next((e for e in custom if e["id"] == appid), None)
+
+
+def drop_files(art):
+    """Deletes pictures this plugin made, unless something still uses them."""
+    used = {p for chosen in covers.values() for p in chosen.values()}
+    used |= {p for e in custom for p in (e.get("art") or {}).values()}
+    for path in (art or {}).values():
+        if path not in used and os.path.dirname(path) == os.path.join(ART_DIR, "custom"):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+
+@app.on_message("chosen")
+def on_chosen(msg):
+    ui_state["picking"] = False
+    what, appid, path = msg["what"], msg["appid"], msg["path"]
+    if path and what == "art":
+        if appid not in lib.games:
+            return refresh()
+        if msg.get("art"):
+            old = covers.get(appid)
+            covers[appid] = msg["art"]
+            drop_files(old)
+            set_flash("ok", f"New picture for {lib.games[appid]['name']}")
+        else:
+            set_flash("error", "That picture couldn't be read")
+    elif path and what == "add":
+        entry = next((e for e in custom if e["path"].lower() == path.lower()), None)
+        if entry:
+            set_flash("info", f"{entry['name']} is already in the list")
+        else:
+            entry = otherlib.new_custom(path, msg["name"], msg["target"], msg.get("arguments", ""))
+            entry["art"] = msg.get("art") or {}
+            custom.append(entry)
+            set_flash("ok", f"Added {entry['name']}")
+        appid = entry["id"]
+    elif path and what == "path":
+        entry = custom_entry(appid)
+        if entry:
+            old = entry.get("art")
+            entry.update(path=path, target=msg["target"], arguments=msg.get("arguments", ""), art=msg.get("art") or {})
+            drop_files(old)
+            set_flash("ok", f"{entry['name']} now starts from the new file")
+    if path:
+        save()
+        lib.apply_custom()
+        note(f"{what}: {appid} <- {path}")
+    app.open_popup()                          # the file window closed the panel: back to the game
+    if appid in lib.games:
+        ui_state["picker"], ui_state["pick_for"] = True, appid
+    refresh(force=True)
+
+
+def close_menu():
+    ui_state["picker"], ui_state["pick_for"] = False, None
+
+
+def open_folder(appid):
+    folder = (lib.games.get(appid) or {}).get("folder") or ""
+    if os.path.isdir(folder):
+        app.open(folder)
+
+
+def game_option(action):
+    """A row under the accounts in a game's menu."""
+    appid = ui_state["pick_for"]
+    game = lib.games.get(appid or "")
+    if not game:
+        return refresh(typing=True)
+    if action == "play":
+        close_menu()
+        refresh(typing=True)
+        return request_launch(appid)
+    if action in ("art", "path"):
+        return choose(action, appid)
+    if action == "folder":
+        return open_folder(appid)
+    if action == "artx":
+        drop_files(covers.pop(appid, None))
+        save()
+        lib.restore_art(appid)
+        set_flash("info", f"{game['name']} has its own picture again")
+        rescan()
+    elif action == "remove":
+        entry = custom_entry(appid)
+        if entry:
+            custom.remove(entry)
+            drop_files(entry.get("art"))
+            drop_files(covers.pop(appid, None))
+            plays.forget(appid)
+            if ui_state["external"] == appid:
+                ui_state["external"] = ""
+            save()
+            lib.apply_custom()
+            set_flash("info", f"Removed {game['name']}")
+    close_menu()
+    refresh(typing=True)
+
+
+def rename(name):
+    entry = custom_entry(ui_state["pick_for"])
+    if entry and name.strip():
+        entry["name"] = name.strip()[:80]
+        save()
+        lib.apply_custom()
+        set_flash("ok", f"Renamed to {entry['name']}")
+    refresh(typing=True)
 
 
 # --- starting games and switching ---------------------------------------------------------------------
@@ -208,7 +405,11 @@ def request_launch(appid, acct=None):
     """A game was picked: play it now, or ask before closing what is running, or switch first.
     `acct` plays it once as that account instead of the chosen one."""
     game = lib.games.get(appid)
-    if not game or ui_state["job"] or not runner:
+    if not game or ui_state["job"]:
+        return
+    if not lib.is_steam(appid):
+        return launch_other(game)
+    if not runner:
         return
     cur, running = current_account()
     acct = acct or lib.account_for(appid, ui_state["mode"], cur)
@@ -238,6 +439,32 @@ def request_launch(appid, acct=None):
 def launch_now(game, acct):
     note(f"launch {game['name']} ({game['appid']}) as {acct['account']}")
     runner.launch(game["appid"])
+    mark_launching(game)
+    set_flash("ok", f"Starting {game['name']}")
+    close_after_launch()
+    refresh()
+    app.retime(tick, next_tick())
+
+
+def launch_other(game):
+    """Epic and added games: just start it; no account to switch and nothing to close."""
+    appid = game["appid"]
+    ui_state["confirm"] = None
+    if game.get("missing"):
+        set_flash("error", f"The file of {game['name']} is gone. Choose it again.")
+        ui_state["picker"], ui_state["pick_for"] = True, appid
+        return refresh()
+    if ui_state["external"] == appid:
+        set_flash("info", f"{game['name']} is already running")
+        return refresh()
+    note(f"launch {game['name']} ({appid})")
+    try:
+        otherlib.launch(game, dry=DRY, log=note)
+    except OSError as e:
+        note(f"launch failed: {e}")
+        set_flash("error", f"Couldn't start {game['name']}")
+        return refresh()
+    plays.started(appid)
     mark_launching(game)
     set_flash("ok", f"Starting {game['name']}")
     close_after_launch()
@@ -418,6 +645,12 @@ def click_point(msg):
 @app.on_message("event")
 def on_event(msg):
     id_ = msg.get("id") or ""
+    if id_ in ("add", "m:add"):
+        return choose("add")
+    if id_.startswith("opt:"):
+        return game_option(id_[4:])
+    if id_ == "ren":
+        return rename(str(msg.get("value") or "")) if msg.get("kind") == "submit" else None
     if id_ == "q":
         ui_state["query"] = str(msg.get("value") or "")
         if msg.get("kind") == "submit":                       # Enter plays the first game shown
@@ -439,9 +672,7 @@ def on_event(msg):
             pick = views.row_action(ui_state["popup_w"], x) == "pick"
         else:
             pw, _ = views.poster_size(ui_state["popup_w"])
-            card = next((c for c in lib.cards(ui_state["mode"], "", None, 0) if c["appid"] == appid), None)
-            wide = bool(card and card["account"] and (ui_state["mode"] == model.AUTO or card["pinned"]))
-            pick = views.poster_action(pw, x, y, wide) == "pick"
+            pick = views.poster_action(pw, x, y) == "pick"
         if pick or msg.get("button") in ("right", "secondary"):
             return open_game_menu(appid)
         return request_launch(appid)
@@ -489,6 +720,8 @@ def on_event(msg):
             return open_game_menu(cards[0]["appid"])
         elif action == "steam" and runner:
             runner.show_game(cards[0]["appid"])
+        elif action == "folder":
+            open_folder(cards[0]["appid"])
         return refresh()
     if id_ == "job":
         action = views.job_buttons(snapshot(), ui_state["popup_w"]).hit(*click_point(msg))
@@ -514,7 +747,7 @@ def on_event(msg):
 
 
 def open_game_menu(appid):
-    if appid in lib.games and lib.accounts:
+    if appid in lib.games:
         ui_state["picker"], ui_state["pick_for"] = True, appid
     refresh(typing=True)
 
@@ -570,10 +803,9 @@ def switch_to(acct):
 # --- start ---------------------------------------------------------------------------------------------------
 
 note(f"started; root={ROOT!r}; games={len(lib.games)}; accounts={len(lib.accounts)}; dry={DRY}")
-if ROOT:
-    rescan_art = [a for a in lib.games if not lib.art.get(a, {}).get("portrait")]
-    if rescan_art:
-        rescan()
+if any((g["source"] != otherlib.CUSTOM and not lib.art.get(a, {}).get("portrait"))
+       or (g["source"] == otherlib.EPIC and not lib.epic_logo) for a, g in lib.games.items()):
+    rescan()
 app.every(next_tick(), tick)
 app.every(3600, animate)
 refresh()

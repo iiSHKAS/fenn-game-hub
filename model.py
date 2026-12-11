@@ -1,17 +1,19 @@
 """What the panel shows, worked out from Steam's files: the games in the order they are offered,
 which account each one is played with, and the words for times. No drawing, no Fenn."""
 
+import os
 import time
 
+import otherlib
 import steamlib
 
 AUTO = "auto"
 
 
 class Library:
-    """A snapshot of Steam's data. scan() reads it again."""
+    """A snapshot of the installed games and Steam's accounts. scan() reads them again."""
 
-    def __init__(self, root, art_dir=None):
+    def __init__(self, root, art_dir=None, custom=None, covers=None, plays=None, epic=None):
         self.root = root
         self.art_dir = art_dir
         self.libs, self.accounts, self.games, self.stats, self.art = [], [], {}, {}, {}
@@ -19,20 +21,79 @@ class Library:
         self.signature = ()
         self.pins = {}                      # appid -> account login the player chose for that game
         self.logo = steamlib.logo_path(root)
+        self.custom = custom if custom is not None else []    # games added by path (saved entries)
+        self.covers = covers if covers is not None else {}    # appid -> pictures the player chose
+        self.plays = plays                                    # otherlib.Plays: non-Steam play time
+        self.epic = epic                                      # where to look for Epic (None: not at all)
+        self.epic_signature = ()
+        self.epic_user = ""                                   # display name signed in to Epic
+        self.epic_logo = ""                                   # the launcher's icon, once it was saved
 
     def scan(self):
         root = self.root
-        self.libs = steamlib.libraries(root)
-        self.signature = steamlib.library_signature(self.libs)      # before reading: a change meanwhile shows
-        self.accounts = steamlib.accounts(root)
-        found = steamlib.installed_games(self.libs)
-        self.games = steamlib.real_games(found, steamlib.app_info(root, found))
-        self.stats = {a["accountid"]: steamlib.play_stats(root, a["accountid"]) for a in self.accounts}
-        self.art = {appid: steamlib.artwork(root, appid, self.art_dir) for appid in self.games}
+        libs, accounts, games = [], [], {}
+        if root:
+            libs = steamlib.libraries(root)
+            self.signature = steamlib.library_signature(libs)      # before reading: a change meanwhile shows
+            accounts = steamlib.accounts(root)
+            found = steamlib.installed_games(libs)
+            games = steamlib.real_games(found, steamlib.app_info(root, found))
+        art = {appid: steamlib.artwork(root, appid, self.art_dir) for appid in games}
+        for game in games.values():
+            game["source"] = otherlib.STEAM
+        if self.epic:
+            self.epic_signature = otherlib.epic_signature(self.epic)
+            self.epic_user = otherlib.epic_user(self.epic)
+            for appid, game in otherlib.epic_games(self.epic).items():
+                games[appid] = game
+                art[appid] = otherlib.epic_cover_files(appid, self.art_dir) if self.art_dir else {}
+        self.libs, self.accounts, self.games, self.art = libs, accounts, games, art
+        logo = os.path.join(self.art_dir, "epic_logo.png") if self.art_dir else ""
+        self.epic_logo = logo if os.path.isfile(logo) else ""
+        self.stats = {a["accountid"]: steamlib.play_stats(root, a["accountid"]) for a in accounts}
+        self.apply_custom()
         self.scanned = time.time()
+
+    def apply_custom(self):
+        """Puts the games added by path and the chosen pictures over what was scanned. Safe to call
+        again after either changes."""
+        wanted = otherlib.custom_games(self.custom)
+        for appid in [a for a, g in self.games.items() if g.get("source") == otherlib.CUSTOM and a not in wanted]:
+            del self.games[appid]
+            self.art.pop(appid, None)
+        self.games.update(wanted)
+        for entry in self.custom:
+            self.art[entry["id"]] = dict(entry.get("art") or {})
+        for appid in self.games:
+            chosen = {k: v for k, v in (self.covers.get(appid) or {}).items() if os.path.isfile(v)}
+            if chosen:
+                self.art[appid] = chosen
+
+    def restore_art(self, appid):
+        """Back to the game's own picture."""
+        game = self.games.get(appid)
+        if not game:
+            return
+        if game["source"] == otherlib.STEAM:
+            self.art[appid] = steamlib.artwork(self.root, appid, self.art_dir)
+        elif game["source"] == otherlib.EPIC:
+            self.art[appid] = otherlib.epic_cover_files(appid, self.art_dir) if self.art_dir else {}
+        self.apply_custom()
+
+    def source_label(self, source):
+        """"Epic · name" when the Epic account is known, else the plain name of where a game is from."""
+        if source == otherlib.EPIC and self.epic_user:
+            return "Epic · " + self.epic_user
+        return otherlib.SOURCE_NAMES[source]
+
+    def is_steam(self, appid):
+        game = self.games.get(appid)
+        return bool(game) and game.get("source", otherlib.STEAM) == otherlib.STEAM
 
     def stale(self):
         """True when games were added or removed since the last scan."""
+        if self.epic and otherlib.epic_signature(self.epic) != self.epic_signature:
+            return True
         return bool(self.libs) and steamlib.library_signature(self.libs) != self.signature
 
     # accounts
@@ -82,14 +143,24 @@ class Library:
         """appid of the game played most recently on any account, or None."""
         best, best_t = None, 0
         for appid in self.games:
-            last = max((self.played(appid, a["accountid"])[0] for a in self.accounts), default=0)
+            last = self.totals(appid)[0]
             if last > best_t:
                 best, best_t = appid, last
         return best
 
+    def totals(self, appid):
+        """(last played, minutes) over every account."""
+        if appid in self.games and not self.is_steam(appid):
+            return self.plays.get(appid) if self.plays else (0, 0)
+        every = [self.played(appid, a["accountid"]) for a in self.accounts]
+        return max((t for t, _ in every), default=0), sum(m for _, m in every)
+
     def account_for(self, appid, mode, current):
         """The account that starts the game: the one chosen for this game, else the chosen one, or in
-        Auto the game's own. Falls back to whoever is signed in, then to the first account."""
+        Auto the game's own. Falls back to whoever is signed in, then to the first account.
+        None for games that are not Steam's."""
+        if appid in self.games and not self.is_steam(appid):
+            return None
         pin = self.pinned(appid)
         if pin:
             return pin
@@ -110,14 +181,15 @@ class Library:
             if q and q not in game["name"].lower():
                 continue
             who = self.account_for(appid, mode, current)
-            if chosen:
+            steam = self.is_steam(appid)
+            if chosen and steam:
                 last, mins = self.played(appid, chosen["accountid"])
             else:
-                every = [self.played(appid, a["accountid"]) for a in self.accounts]
-                last, mins = max((t for t, _ in every), default=0), sum(m for _, m in every)
+                last, mins = self.totals(appid)
             out.append({"appid": appid, "name": game["name"], "art": self.art.get(appid, {}), "last": last,
                         "mins": mins, "account": who, "ready": game["ready"], "pinned": bool(self.pinned(appid)),
-                        "dim": bool(chosen) and last == 0 and mins == 0 and game["owner"] != chosen["steamid"],
+                        "source": game.get("source", otherlib.STEAM), "missing": game.get("missing", False),
+                        "dim": steam and bool(chosen) and last == 0 and mins == 0 and game["owner"] != chosen["steamid"],
                         "running": str(running) == appid})
         out.sort(key=lambda c: (not c["running"], c["dim"], -c["last"], c["name"].lower()))
         return out
